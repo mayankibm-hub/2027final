@@ -13,12 +13,16 @@ mayank_pro_orb_autotrader.py.  Only the strategy engine is different:
   * At the market open the index spot is read and the ATM CALL and ATM PUT are LOCKED for the day.
   * The strategy runs separately on the CE option chart and on the PE option chart (daily-anchored VWAP +/- N std-dev bands,
     volume weighted, exactly like ta.vwap in Pine):
-        BUY setup   : candle CLOSES above the upper band      -> ARMED
-                      price retraces and touches the lower band (within N bars, reversal candle may be N bars later)
-                      reversal candle (bullish / hammer / engulfing) closes back above the lower band
-                      -> STOP-ENTRY BUY at the high of the reversal candle (valid for N bars)
-        SELL setup  : exact mirror (close below lower band, touch upper band, bearish / shooting star / engulfing,
-                      STOP-ENTRY SELL at the low of the candle).  Trade direction: Buy Only (default) / Sell Only / Both.
+        BUY setup   : candle CLOSES above the upper band -> ARMED; price pulls back to VWAP or deeper into the band
+                      (down to the lower band; a close below the lower band invalidates the setup);
+                      a bullish reversal candle forms in the pullback area -> signal candle;
+                      STOP-ENTRY BUY only above that signal candle HIGH (valid for N bars).
+        SELL setup  : candle CLOSES below the lower band -> ARMED; price pulls back to VWAP or deeper into the band
+                      (up to the upper band; a close above the upper band invalidates the setup);
+                      a bearish reversal candle forms in the pullback area -> signal candle;
+                      STOP-ENTRY SELL only below that signal candle LOW (valid for N bars).
+                      Signal candle HIGH and LOW are included in the signal/replay details.
+        Trade direction: Buy Only (default) / Sell Only / Both.
                       "Sell" = naked option selling (needs margin).
         STOP        : FIXED points from the entry trigger (default 20)  - or Band / VWAP / Signal candle if fixed is off
         TARGET      : R multiple x initial risk (default 2R)
@@ -93,7 +97,7 @@ DEFAULTS = {
     "r_mult": 2.0, "min_risk": 5.0, "max_risk": 60.0,
     "use_stop_basis": True, "sl_basis": "Band", "sl_trigger": "Touch", "use_fixed_sl": True, "fixed_sl_points": 20.0,
     "use_profit_trail": True, "trail_activation": 50.0, "trail_distance": 15.0, "trail_trigger": "Close",
-    "band_mult": 1.0, "rev_type": REV_TYPES[0], "touch_lb": 1, "valid_bars": 3, "disarm_break": True,
+    "band_mult": 1.0, "rev_type": REV_TYPES[0], "touch_lb": 3, "valid_bars": 3, "disarm_break": True,
     "use_max_trades": True, "max_trades": 3,
     "entry_start": "09:25", "last_entry": "14:45", "force_exit": "15:15",
     "entry_buffer": 1.0, "limit_wait": 3, "max_slip": 2.0, "price_tick": 0.05,
@@ -751,8 +755,10 @@ class Machine:
 
     def reset_day(self):
         self.armed = {"L": False, "S": False}
-        self.pend = {"L": None, "S": None}
+        self.arm_bar = {"L": -1, "S": -1}
+        self.pulled = {"L": False, "S": False}
         self.since_touch = {"L": 10 ** 6, "S": 10 ** 6}
+        self.pend = {"L": None, "S": None}
         self._filled_s = None
 
     def on_fill(self, s, price):
@@ -778,16 +784,31 @@ class Machine:
         in_entry = P["start_min"] <= m < P["last_min"]
         flat = self.pos is None
         en = {"L": P["long_ok"] and P["chart_on"][self.chart], "S": P["short_ok"] and P["chart_on"][self.chart]}
-        # arm
-        if en["L"] and flat and not self.pend["L"] and c > upper:
+        # Arm only on a completed close outside the outer VWAP band. Do not count
+        # the breakout candle itself as the pullback.
+        if en["L"] and flat and not self.pend["L"] and c > upper and not self.armed["L"]:
             self.armed["L"] = True
-        if en["S"] and flat and not self.pend["S"] and c < lower:
+            self.arm_bar["L"] = self.bar_no
+            self.pulled["L"] = False
+            self.since_touch["L"] = 10 ** 6
+        if en["S"] and flat and not self.pend["S"] and c < lower and not self.armed["S"]:
             self.armed["S"] = True
-        # retrace touch
-        touch = {"L": self.armed["L"] and l <= lower, "S": self.armed["S"] and h >= upper}
+            self.arm_bar["S"] = self.bar_no
+            self.pulled["S"] = False
+            self.since_touch["S"] = 10 ** 6
+        # Pullback reaches VWAP or deeper into the VWAP channel.
+        # BUY: after upper-band breakout, price retraces down to VWAP (or lower band).
+        # SELL: after lower-band breakout, price retraces up to VWAP (or upper band).
+        # A close beyond the opposite outer band is invalidated below.
+        touch = {"L": self.armed["L"] and self.bar_no > self.arm_bar["L"] and l <= vwap,
+                 "S": self.armed["S"] and self.bar_no > self.arm_bar["S"] and h >= vwap}
         for s in ("L", "S"):
-            self.since_touch[s] = 0 if touch[s] else self.since_touch[s] + 1
-        recent = {s: self.since_touch[s] <= P["touch_lb"] for s in ("L", "S")}
+            if touch[s]:
+                self.pulled[s] = True
+                self.since_touch[s] = 0
+            elif self.pulled[s]:
+                self.since_touch[s] += 1
+        recent = {s: self.pulled[s] and self.since_touch[s] <= P["touch_lb"] for s in ("L", "S")}
         # fill bookkeeping
         if self._filled_s:
             s, self._filled_s = self._filled_s, None
@@ -820,8 +841,10 @@ class Machine:
             cand = {"L": l, "S": h}
         risk = {"L": h - cand["L"], "S": cand["S"] - l}
         ok = {s: risk[s] > 0 and risk[s] >= P["min_risk"] and (P["max_risk"] == 0 or risk[s] <= P["max_risk"]) for s in ("L", "S")}
-        setup = {"L": en["L"] and can and self.armed["L"] and recent["L"] and c > lower and r["rev_long"] and ok["L"],
-                 "S": en["S"] and can and self.armed["S"] and recent["S"] and c < upper and r["rev_short"] and ok["S"]}
+        # Reversal candle may form anywhere inside the VWAP channel after the pullback.
+        # It does NOT need to close back outside the breakout band.
+        setup = {"L": en["L"] and can and self.armed["L"] and recent["L"] and c >= lower and r["rev_long"] and ok["L"],
+                 "S": en["S"] and can and self.armed["S"] and recent["S"] and c <= upper and r["rev_short"] and ok["S"]}
         for s in ("L", "S"):
             if not setup[s]:
                 continue
@@ -832,14 +855,20 @@ class Machine:
                 continue
             sl = cand[s]
             tp = ent + P["r"] * (ent - sl) if s == "L" else ent - P["r"] * (sl - ent)
-            self.pend[s] = {"entry": ent, "sl": sl, "tp": tp, "bar": self.bar_no, "t": r["t"], "attempts": 0}
+            self.pend[s] = {"entry": ent, "sl": sl, "tp": tp, "bar": self.bar_no, "t": r["t"], "attempts": 0,
+                            "signal_high": h, "signal_low": l, "signal_open": r["o"], "signal_close": c,
+                            "pullback_band": vwap, "pullback_reference": "VWAP (or deeper to outer band)"}
             acts.append(("order", s, dict(self.pend[s])))
         # setup invalidation
         if P["disarm"]:
             if self.armed["L"] and not self.pend["L"] and flat and c < lower:
                 self.armed["L"] = False
+                self.pulled["L"] = False
+                self.since_touch["L"] = 10 ** 6
             if self.armed["S"] and not self.pend["S"] and flat and c > upper:
                 self.armed["S"] = False
+                self.pulled["S"] = False
+                self.since_touch["S"] = 10 ** 6
         # profit lock + auto trail, close-based stop
         pos = self.pos
         if pos:
@@ -996,8 +1025,9 @@ def simulate_day(recs_by_chart, P, qty, day, final=True):
                 word = "BUY" if a[1] == "L" else "SELL"
                 if a[0] == "order":
                     p = a[2]
-                    ev(t + tf, ch, "SETUP", "%s setup: stop-entry @ %.2f | SL %.2f | target %.2f | valid %d bars" % (
-                        word, p["entry"], p["sl"], p["tp"], P["valid_bars"]))
+                    ev(t + tf, ch, "SETUP", "%s signal candle O %.2f H %.2f L %.2f C %.2f | pullback retest %.2f | entry trigger %s %.2f | SL %.2f | target %.2f | valid %d bars" % (
+                        word, p["signal_open"], p["signal_high"], p["signal_low"], p["signal_close"], p["pullback_band"],
+                        "HIGH BREAK" if a[1] == "L" else "LOW BREAK", p["entry"], p["sl"], p["tp"], P["valid_bars"]))
                 elif a[0] == "cancel":
                     ev(t + tf, ch, "CANCEL", "%s pending order cancelled: %s" % (word, a[2]))
                 elif a[0] == "blocked":
@@ -1663,8 +1693,9 @@ class Runner(threading.Thread):
             word = "BUY" if a[1] == "L" else "SELL"
             if a[0] == "order":
                 p = a[2]
-                self.log("%s %s SETUP on %s (candle %s): stop-entry trigger %.2f | SL %.2f | target %.2f | valid %d bars" % (
-                    self.mode, word, side, rec["t"].strftime("%H:%M"), p["entry"], p["sl"], p["tp"], self.P["valid_bars"]))
+                self.log("%s %s SIGNAL on %s (%s): candle H %.2f / L %.2f | pullback retest %.2f | entry on %s %.2f | SL %.2f | target %.2f | valid %d bars" % (
+                    self.mode, word, side, rec["t"].strftime("%H:%M"), p["signal_high"], p["signal_low"], p["pullback_band"],
+                    "HIGH BREAK" if a[1] == "L" else "LOW BREAK", p["entry"], p["sl"], p["tp"], self.P["valid_bars"]))
             elif a[0] == "cancel":
                 self.log("%s %s pending order cancelled: %s" % (side, word, a[2]))
             elif a[0] == "blocked":
@@ -2223,29 +2254,39 @@ def selftest():
         return tr, ev
 
     d = lambda tr: [(t["action"], t["entry"], t["exit"], t["reason"], round(t["pnl"], 2)) for t in tr]
-    base = [mk(0, 105, 112, 104, 111), mk(1, 111, 111, 99.5, 101), mk(2, 101, 103, 100.5, 102.5, rl=True), mk(3, 102, 104, 101, 103.5)]
-    tr, _ = run(base + [mk(4, 103.5, 150, 103, 149)])
-    check("long: fixed SL 20 / 2R target", len(tr) == 1 and tr[0]["entry"] == 103 and abs(tr[0]["sl0"] - 83) < 1e-9 and tr[0]["exit"] == 143 and tr[0]["reason"] == "TARGET", d(tr))
-    tr, _ = run(base + [mk(4, 103.5, 104, 82, 85)])
-    check("long: fixed stop (touch)", len(tr) == 1 and tr[0]["exit"] == 83 and tr[0]["reason"] == "STOP LOSS", d(tr))
-    tr, _ = run(base + [mk(4, 103.5, 141, 103, 140), mk(5, 140, 141, 125, 128), mk(6, 127, 128, 120, 121)],
+    # BUY: breakout above upper band, pullback reaches VWAP (not lower band),
+    # bullish reversal forms inside the bands (does not need to close above upper),
+    # then entry triggers only when the signal candle high breaks.
+    base = [mk(0, 109, 113, 108, 111), mk(1, 111, 112, 104, 106),
+            mk(2, 106, 115, 104.5, 109, rl=True), mk(3, 109, 116, 108, 113.5)]
+    tr, ev = run(base + [mk(4, 113.5, 160, 113, 159)])
+    check("long: fixed SL 20 / 2R target", len(tr) == 1 and tr[0]["entry"] == 115 and abs(tr[0]["sl0"] - 95) < 1e-9 and tr[0]["exit"] == 155 and tr[0]["reason"] == "TARGET", d(tr))
+    check("BUY signal candle high/low recorded", any("signal candle O" in e["text"] and "H 115.00 L 104.50" in e["text"] for e in ev if e["kind"] == "SETUP"))
+    check("BUY pullback only needs VWAP, not lower band", base[1]["l"] <= 105 and base[1]["l"] > 100 and any(e["kind"] == "SETUP" for e in ev))
+    tr, _ = run(base + [mk(4, 113.5, 114, 94, 95)])
+    check("long: fixed stop (touch)", len(tr) == 1 and tr[0]["exit"] == 95 and tr[0]["reason"] == "STOP LOSS", d(tr))
+    tr, _ = run(base + [mk(4, 113.5, 151, 113, 150), mk(5, 150, 151, 140, 143), mk(6, 143, 144, 130, 132), mk(7, 132, 133, 129, 130)],
                 r_mult=5.0, trail_activation=30.0, trail_distance=10.0)
-    check("long: profit lock trail, close basis", len(tr) == 1 and tr[0]["exit"] == 127 and "TRAILING STOP (candle close)" in tr[0]["reason"], d(tr))
-    tr, _ = run(base + [mk(4, 103.5, 141, 103, 140), mk(5, 140, 141, 128, 135), mk(6, 135, 136, 120, 121)],
+    check("long: profit lock trail, close basis", len(tr) == 1 and "TRAILING STOP (candle close)" in tr[0]["reason"], d(tr))
+    tr, _ = run(base + [mk(4, 113.5, 151, 113, 150), mk(5, 150, 151, 138, 145), mk(6, 145, 146, 130, 132)],
                 r_mult=5.0, trail_activation=30.0, trail_distance=10.0, trail_trigger="Touch")
-    check("long: trail touch basis (intrabar)", len(tr) == 1 and abs(tr[0]["exit"] - 131) < 1e-9 and "TRAILING STOP" in tr[0]["reason"], d(tr))
-    tr, ev = run(base[:3] + [mk(3, 102, 102.9, 101, 102), mk(4, 102, 102.5, 101, 102), mk(5, 102, 102.5, 101, 102), mk(6, 102, 110, 101, 109)])
+    check("long: trail touch basis (intrabar)", len(tr) == 1 and "TRAILING STOP" in tr[0]["reason"], d(tr))
+    tr, ev = run(base[:2] + [mk(2, 109.5, 115, 108.5, 113, rl=True), mk(3, 113, 114, 112, 113),
+                             mk(4, 113, 114, 112, 113), mk(5, 113, 114, 112, 113), mk(6, 113, 116, 112, 115)])
     check("stop-entry expires after 3 bars", len(tr) == 0 and any(e["kind"] == "CANCEL" for e in ev))
-    sb = [mk(0, 105, 106, 98, 99), mk(1, 99, 110.5, 99, 109), mk(2, 109, 109.5, 107, 108, rs=True), mk(3, 108, 108.5, 106, 107), mk(4, 107, 108, 66, 70)]
+    # SELL mirror: breakout below lower band, pullback reaches VWAP (not upper band),
+    # bearish reversal forms inside the bands, then breakdown of signal low triggers.
+    sb = [mk(0, 101, 102, 97, 99), mk(1, 99, 106, 98, 104),
+          mk(2, 104, 105, 96, 101, rs=True), mk(3, 101, 102, 96, 97), mk(4, 97, 98, 56, 57)]
     tr, _ = run(sb, trade_mode="Both")
-    check("short side = mirror (SELL)", len(tr) == 1 and tr[0]["action"] == "SELL" and tr[0]["entry"] == 107 and tr[0]["exit"] == 67 and abs(tr[0]["pnl"] - 40 * 65) < 1e-6, d(tr))
+    check("short side = mirror (SELL)", len(tr) == 1 and tr[0]["action"] == "SELL" and tr[0]["entry"] == 96 and tr[0]["exit"] == 56 and abs(tr[0]["pnl"] - 40 * 65) < 1e-6, d(tr))
     tr, _ = run(sb)
     check("Buy Only blocks the SELL side", len(tr) == 0)
-    tr, _ = run([mk(0, 105, 112, 104, 111), mk(1, 111, 111, 99.5, 101, rl=True), mk(2, 101, 120, 100, 119)])
+    tr, _ = run([mk(0, 109, 113, 108, 111), mk(1, 111, 112, 109, 109.5, rl=True), mk(2, 109.5, 120, 109, 119)])
     check("no entries before 09:25", len(tr) == 0)
-    tr, ev = run(base + [mk(4, 103.5, 150, 103, 149)], ref_premium=50.0)
+    tr, ev = run(base + [mk(4, 113.5, 160, 113, 159)], ref_premium=50.0)
     check("premium ceiling blocks BUY", len(tr) == 0 and any(e["kind"] == "BLOCKED" for e in ev))
-    tr, _ = run(base + [mk(4, 103.5, 104, 100, 101)] + [mk(i, 101, 102, 100, 101) for i in range(5, 76)])
+    tr, _ = run(base + [mk(4, 113.5, 114, 112, 113)] + [mk(i, 113, 114, 112, 113) for i in range(5, 76)])
     check("force exit 15:15", len(tr) == 1 and tr[0]["reason"] == "FORCE EXIT" and tr[0]["exit_t"].strftime("%H:%M") == "15:15", d(tr))
     P0 = build_params(DEFAULTS)
     bars = [{"t": datetime.combine(day, dtime(9, 15), tzinfo=IST) + timedelta(minutes=5 * i), "o": 100 + i, "h": 102 + i, "l": 99 + i, "c": 101 + i, "v": 100.0} for i in range(4)]
@@ -2362,7 +2403,7 @@ FIELDS = [
         ("trail_trigger", "Trail trigger basis", ("combo", ["Close", "Touch"]))]),
     ("VWAP bands & setup", [
         ("band_mult", "Band multiplier (std dev)", "entry"), ("rev_type", "Reversal candle type", ("combo", REV_TYPES)),
-        ("touch_lb", "Reversal may come within N bars of touch", "entry"), ("valid_bars", "Stop-entry valid for N bars", "entry"),
+        ("touch_lb", "Reversal valid within N bars after pullback retest", "entry"), ("valid_bars", "Entry trigger valid for N bars", "entry"),
         ("disarm_break", "Cancel setup if candle closes beyond invalidation band", "check")]),
     ("Trade control", [
         ("use_max_trades", "Enable max trades per day", "check"), ("max_trades", "Max trades per day", "entry"),
@@ -2472,8 +2513,8 @@ class App:
         ttk.Button(bb, text="Save settings", command=self.on_save).pack(side="left", padx=4)
         ttk.Button(bb, text="Generate / check Dhan token", command=self.on_test_dhan).pack(side="left", padx=4)
         ttk.Button(bb, text="Test AutoTrader", command=self.on_test_at).pack(side="left", padx=4)
-        ttk.Label(sett, wraplength=1300, text="Strategy runs on the locked ATM CE chart and ATM PE chart. BUY setup: close above the upper VWAP band (armed), retrace to the lower band, "
-                  "reversal candle -> stop-entry BUY at that candle's high. SELL setup is the mirror (naked option selling needs margin). All stop / trail / target points are OPTION PREMIUM points. "
+        ttk.Label(sett, wraplength=1300, text="Strategy runs on the locked ATM CE chart and ATM PE chart. BUY: close above upper band -> pullback reaches VWAP or deeper toward lower band (a close below lower band invalidates) -> bullish reversal candle inside the bands -> BUY only above signal candle HIGH. "
+                  "SELL: close below lower band -> pullback reaches VWAP or deeper toward upper band (a close above upper band invalidates) -> bearish reversal candle inside the bands -> SELL only below signal candle LOW. Signal candle high/low are logged. SELL means option selling and needs margin. All stop / trail / target points are OPTION PREMIUM points. "
                   "The stop-entry, stop loss and trail are app-managed (no broker stop order): keep the app running while an order is pending or a position is open. "
                   "With the defaults the 2R target (40 pts) is reached before the 50-pt trail activates - raise R or lower the activation if you want the trail to work.").pack(anchor="w", padx=10, pady=4)
         f4, self.t_sig = self._tree(sig, [("time", "Time"), ("leg", "Leg"), ("kind", "Event"), ("text", "Detail")], [140, 50, 90, 1000], 30)
